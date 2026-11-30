@@ -24,6 +24,8 @@ CAPACITY_MAX_PCT = 95
 CAPACITY_RANGE = (30.0, 70.0)
 CAPACITY_AVERAGE_OF = 3
 MAP_POINTS = 10
+# Odometer difference between two records that means driving in between (the odometer is whole km).
+UNSEEN_KM = 3.0
 
 
 def km_between(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -135,27 +137,33 @@ def real_range(trips: list[dict], charges: list[dict], battery_now: float | None
     of a trip or charge - at the start of the next one (and, parked now, down to the current battery). Highway and
     city use their own trips' battery plus the share of the parked use proportional to their km.
     state: "parked", "driving" or "charging". trips need start, end, battery_start, battery_end, km, highway;
-    charges need start, end, battery_start, battery_end."""
+    charges need start, end, battery_start, battery_end. With odometers (trips: at the end; charges: where the car
+    was), battery missing between two records with driving in between (no readings) is not counted as parked use."""
     events = []
     for t in trips:
         if None in (t.get("start"), t.get("end"), t.get("battery_start"), t.get("battery_end"), t.get("km")):
             continue
         events.append((t["start"], t["end"], float(t["battery_start"]), float(t["battery_end"]),
-                       (float(t["km"]), bool(t.get("highway")))))
+                       (float(t["km"]), bool(t.get("highway"))),
+                       float(t["odometer"]) - float(t["km"]) if t.get("odometer") else None,
+                       float(t["odometer"]) if t.get("odometer") else None))
     for c in charges:
         if None in (c.get("start"), c.get("end"), c.get("battery_start"), c.get("battery_end")):
             continue
-        events.append((c["start"], c["end"], float(c["battery_start"]), float(c["battery_end"]), None))
+        events.append((c["start"], c["end"], float(c["battery_start"]), float(c["battery_end"]), None,
+                       *([float(c["odometer"])] * 2 if c.get("odometer") else [None, None])))
     events.sort(key=lambda e: e[0])
     items = []  # (time, kind, pct, km, category)
-    previous = None
-    for start, end, b0, b1, trip in events:
-        if previous is not None and previous - b0 > 0:
+    previous = odo_previous = None
+    for start, end, b0, b1, trip, odo0, odo1 in events:
+        unseen = odo_previous is not None and odo0 is not None and odo0 - odo_previous > UNSEEN_KM
+        if previous is not None and previous - b0 > 0 and not unseen:
             items.append((start, "parked", previous - b0, 0.0, None))
         if trip:
             km, highway = trip
             items.append((end, "trip", max(b0 - b1, 0.0), km, "highway" if highway else "city"))
         previous = b1
+        odo_previous = odo1 if odo1 is not None else odo_previous
     if state == "parked" and previous is not None and battery_now is not None and previous - battery_now > 0:
         items.append((now, "parked", previous - battery_now, 0.0, None))
     items.sort(key=lambda i: i[0], reverse=True)

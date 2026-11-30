@@ -189,6 +189,24 @@ class ChargeSession:
         self.gaps += add
         return add
 
+    def pause(self, now: float) -> float:
+        """Readings stopped: count up to now and hold. Returns the power it had, for resume()."""
+        self.advance(now)
+        power, self.power = self.power, 0.0
+        return power
+
+    def resume(self, since: float, now: float, power_before: float, power_now: float, battery_before: float | None,
+               battery_now: float | None, capacity: float) -> None:
+        """Readings are back and the car stayed plugged in: fill the stretch since they stopped and carry on."""
+        if now - since <= GAP_SECONDS:
+            if power_before > POWER_ON_KW and power_now > POWER_ON_KW:
+                self.energy += power_before * max(now - since, 0.0) / 3600
+        else:
+            self.fill_gap(since, now, power_before, power_now, battery_before, battery_now, capacity)
+        self.power, self.power_time = max(power_now, 0.0), now
+        if battery_now is not None:
+            self.add_battery(now, battery_now)
+
     def result(self, end: float, battery_end: float | None, capacity: float) -> dict:
         """Final numbers for the diary."""
         self.advance(end)

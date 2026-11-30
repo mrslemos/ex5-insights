@@ -25,7 +25,7 @@ from .const import (
     ACTION_COST, ACTION_KWH, ARRIVAL_WAIT, CHARGING_STATE, CONF_CAPACITY, CONF_CAPACITY_FACTOR, CONF_COLOR,
     CONF_DEVICE, CONF_END_MINUTES, CONF_NOTIFY, CONF_PLACES, DEFAULT_CAPACITY, DEFAULT_CAPACITY_FACTOR,
     DEFAULT_END_MINUTES, DOMAIN, EVENT_CHARGE_FINISHED, EVENT_TRIP_FINISHED, KEY_BATTERY, KEY_CHARGER, KEY_ENGINE,
-    KEY_ODOMETER, KEY_PACK, KEY_PARK, KEY_POWER, KEY_RANGE, KEY_REPORTED, KEY_TRACKER, KEY_TRIP, MIN_TRIP_KM, MONTHS,
+    KEY_ODOMETER, KEY_PACK, KEY_PARK, KEY_POWER, KEY_RANGE, KEY_REPORTED, KEY_TRACKER, KEY_TRIP, MIN_TRIP_KM, MONTHS, OUTAGE_MIN, OUTAGE_MOVED_KM, OUTAGE_SETTLE,
     REQUIRED_KEYS, SIGNAL_UPDATE, SOURCE_DOMAIN, SOURCE_KEYS, STORAGE_VERSION, TEXTS, TRIP_END_SECONDS, lang_key,
 )
 from .geo import PLACES
@@ -74,6 +74,7 @@ class Ex5Tracker:
         self.data: dict[str, Any] = {}
         self.session: core.ChargeSession | None = None
         self._idle_since: float | None = None
+        self._readable_since: float | None = None  # during an outage: since when everything reads again
         self._unsubs: list = []
         self._stats_timer = None
         self.meter: trips.CapacityMeter | None = None
@@ -147,12 +148,17 @@ class Ex5Tracker:
             "stop": stored.get("stop"),
             "trip": stored.get("trip"),
             "capacity_measurements": stored.get("capacity_measurements", []),
+            "outage": stored.get("outage"),
         }
         if stored.get("meter"):
             self.meter = trips.CapacityMeter.from_dict(stored["meter"])
         if stored.get("session"):
             self.session = core.ChargeSession.from_dict(stored["session"])
-            self._resume_after_restart()
+            if self.data["outage"] is None and self._readable():
+                self._resume_after_restart()
+            elif self.data["outage"] is None:
+                # Geely Connect is not up yet: nothing read since the last power reading.
+                self._start_outage(self.session.power_time or dt_util.utcnow().timestamp(), advance=False)
             if self.meter:
                 self.meter.valid = False  # the energy sum missed the time Home Assistant was off
         watch = [self.entities[k] for k in (KEY_POWER, KEY_CHARGER, KEY_BATTERY, KEY_ODOMETER, KEY_REPORTED, KEY_TRIP,
@@ -161,7 +167,8 @@ class Ex5Tracker:
         self._unsubs.append(async_track_time_interval(self.hass, self._on_tick, timedelta(seconds=60)))
         self._unsubs.append(self.hass.bus.async_listen("mobile_app_notification_action", self._on_notification))
         self._mark_odometer()
-        self._evaluate(dt_util.utcnow().timestamp())
+        if not self._in_outage(dt_util.utcnow().timestamp()):
+            self._evaluate(dt_util.utcnow().timestamp())
         self._schedule_statistics()
         if self.data["stop"] is None and self.data["trip"] is None:
             await self._set_stop_here()
@@ -203,6 +210,13 @@ class Ex5Tracker:
     def _battery(self) -> float | None:
         return _float(self._state(KEY_BATTERY))
 
+    def _readable(self) -> bool:
+        """Whether Geely Connect is giving readings ("unavailable" says nothing about the car)."""
+        power, charger = self._state(KEY_POWER), self._state(KEY_CHARGER)
+        return (self._battery() is not None and _float(self._state(KEY_ODOMETER)) is not None
+                and charger is not None and charger.state not in _BAD
+                and power is not None and power.state != STATE_UNAVAILABLE)
+
     def _charging_now(self) -> bool:
         charger = self._state(KEY_CHARGER)
         power, _ = self._power()
@@ -228,6 +242,8 @@ class Ex5Tracker:
             return
         now = dt_util.utcnow().timestamp()
         eid = event.data["entity_id"]
+        if self._in_outage(now):
+            return
         new: State | None = event.data.get("new_state")
         old: State | None = event.data.get("old_state")
         if eid in (self.entities.get(KEY_ODOMETER), self.entities.get(KEY_TRIP)):
@@ -273,6 +289,8 @@ class Ex5Tracker:
     @callback
     def _on_tick(self, _now: datetime) -> None:
         now = dt_util.utcnow().timestamp()
+        if self._in_outage(now):
+            return
         if self.session:
             self.session.advance(now)
             if self.meter:
@@ -302,6 +320,80 @@ class Ex5Tracker:
                 self._finish_session(self._idle_since)
         else:
             self._idle_since = None
+
+    # ------------------------------------------------------------ outages
+
+    def _in_outage(self, now: float) -> bool:
+        """Follows Geely Connect going away and coming back. True while nothing should be concluded."""
+        outage = self.data["outage"]
+        if not self._readable():
+            self._readable_since = None
+            if outage is None:
+                self._start_outage(now)
+            return True
+        if outage is None:
+            return False
+        if self._readable_since is None:
+            self._readable_since = now
+        if now - self._readable_since < OUTAGE_SETTLE:
+            return True
+        self._end_outage(now)
+        return False
+
+    def _start_outage(self, now: float, advance: bool = True) -> None:
+        s = self.session
+        battery = s.battery if s and s.battery is not None else (
+            s.battery_start if s else (self.data["last_report"] or {}).get("battery"))
+        power = 0.0
+        if s:
+            if advance:
+                power = s.pause(now)
+            else:
+                power, s.power = s.power, 0.0
+        self.data["outage"] = {"since": now, "battery": battery, "power": power}
+        self._idle_since = None
+        if self.meter:
+            self.meter.power = 0.0
+        _LOGGER.debug("No readings from Geely Connect")
+        self._save(now=True)
+        self._notify_entities()
+
+    def _end_outage(self, now: float) -> None:
+        outage, self.data["outage"], self._readable_since = self.data["outage"], None, None
+        since = float(outage["since"])
+        odo, meter = self._distance_now()
+        s, trip, stop = self.session, self.data["trip"], self.data["stop"] or {}
+        if s:
+            if s.odometer is not None and odo is not None and odo - s.odometer > OUTAGE_MOVED_KM:
+                # The charge ended while there were no readings: close it with the last ones.
+                self._finish_session(since, outage.get("battery"))
+                self.data["last_report"] = {}
+                s = None
+            else:
+                power, _ = self._power()
+                s.resume(since, now, float(outage.get("power") or 0.0), power, outage.get("battery"),
+                         self._battery(), self.capacity)
+                self.meter = trips.CapacityMeter(power_time=now)  # the energy sum missed the outage
+                pack = _float(self._state(KEY_PACK))
+                if pack is not None:
+                    self.meter.add_pack_power(now, pack)
+        if trip is not None:
+            # Driven on during the outage: the arrival time is not known, so the trip goes on from now.
+            if (trip.get("odometer"), trip.get("trip_meter")) != (odo, meter):
+                self._on_distance(now, None, None)
+        elif stop.get("odometer") and odo is not None:
+            km = odo - float(stop["odometer"])
+            if meter is not None and stop.get("trip_meter") is not None and meter >= float(stop["trip_meter"]):
+                km = meter - float(stop["trip_meter"])
+            if km >= OUTAGE_MOVED_KM and now - since - OUTAGE_SETTLE >= OUTAGE_MIN:
+                _LOGGER.warning("The car drove %.1f km while Geely Connect had no readings: trip not recorded, "
+                                "there is no real time for it", km)
+                self.data["last_report"] = {}  # battery from before the drive: not the start of a charge
+                self.hass.async_create_task(self._set_stop_here())
+            elif km > 0.05:
+                self._on_distance(now, None, None)
+        self._save(now=True)
+        self._notify_entities()
 
     # ------------------------------------------------------------ sessions
 
@@ -357,7 +449,7 @@ class Ex5Tracker:
             ended = charger.last_changed.timestamp() if charger is not None else now
             self._idle_since = max(min(ended, now), s.start)
 
-    def _finish_session(self, end: float) -> None:
+    def _finish_session(self, end: float, battery_end: float | None = None) -> None:
         s = self.session
         self.session, self._idle_since = None, None
         meter, self.meter = self.meter, None
@@ -365,7 +457,7 @@ class Ex5Tracker:
         if measured:
             self.data["capacity_measurements"].append({"time": end, "kind": s.kind, **measured})
             _LOGGER.debug("Battery capacity measured: %s", measured)
-        result = s.result(end, self._battery(), self.capacity)
+        result = s.result(end, self._battery() if battery_end is None else battery_end, self.capacity)
         if result["battery_end"] is not None:
             self.data["last_report"] = {"battery": result["battery_end"], "time": end}
         if not result.pop("valid"):
@@ -442,6 +534,7 @@ class Ex5Tracker:
         trip = self.data["trip"]
         if trip is not None:
             trip["last_move"] = now
+            trip["odometer"], trip["trip_meter"] = self._distance_now()
             trip.pop("closing_since", None)
             self._save()
             return
@@ -461,6 +554,7 @@ class Ex5Tracker:
         self.data["trip"] = {
             "start": now, "last_move": now, "battery_start": self._battery(),
             "points": [[origin[0], origin[1], now]] if origin else [],
+            "odometer": odo, "trip_meter": meter,
         }
         _LOGGER.debug("Trip started")
         self._save(now=True)

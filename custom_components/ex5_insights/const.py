@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "ex5_insights"
-VERSION = "0.2.4"  # also in manifest.json; changes the cards' script address so browsers fetch the new one
+VERSION = "0.2.5"  # also in manifest.json; changes the cards' script address so browsers fetch the new one
 SOURCE_DOMAIN = "geely_connect"  # the Geely Connect integration (YossiKon/geely-connect)
 
 CONF_DEVICE = "device_id"
@@ -21,6 +21,12 @@ DEFAULT_CAPACITY_FACTOR = 1.0
 TRIP_END_SECONDS = 300
 ARRIVAL_WAIT = 180
 MIN_TRIP_KM = 0.3
+# Geely Connect without readings (session dropped, reload): nothing is concluded until every reading has been back for
+# OUTAGE_SETTLE seconds (after a re-login they come back, drop and come back again in ~10 s, and the first position can
+# be a minute old). Distance driven with no readings is not a trip: there is no real time for it.
+OUTAGE_SETTLE = 75
+OUTAGE_MIN = 120
+OUTAGE_MOVED_KM = 1.0
 
 STORAGE_VERSION = 1
 SIGNAL_UPDATE = f"{DOMAIN}_update_{{}}"  # formatted with the entry id
