@@ -176,6 +176,57 @@ class Charges(unittest.TestCase):
         self.assertEqual(car.t.data["charges"][0]["battery_end"], 84)
 
 
+class Restart(unittest.TestCase):
+    def start(self, car):
+        """Home Assistant starts with what was stored: Geely Connect may not be up yet."""
+        stored = car.t._snapshot()
+        new = Car(0, 0, 0, now=car.now + 120)
+        new.lose()
+        tracker.dt_util.utcnow.return_value.timestamp.return_value = new.now
+
+        async def load():
+            return stored
+
+        async def noop(*_):
+            return None
+
+        new.t._unsubs = []
+        new.t._store.async_load = load
+        new.t._set_stop_here = noop
+        asyncio.run(new.t.async_start())
+        return new
+
+    def test_restart_during_a_charge_with_geely_not_up_yet(self):
+        car = charging_car()
+        energy = car.t.session.energy
+        new = self.start(car)
+        for _ in range(8):
+            new.tick()
+        self.assertIsNotNone(new.t.session)
+        self.assertEqual(new.t.data["charges"], [])
+        new.set(85, 1000.0, 50.0, power=6.0, charger="Charging")
+        new.all_events()
+        for _ in range(3):
+            new.tick()
+        s = new.t.session
+        self.assertIsNotNone(s)
+        self.assertIsNone(new.t.data["outage"])
+        self.assertGreater(s.gaps, 0.8)
+        self.assertLess(s.energy + s.gaps - energy, 1.5)
+
+    def test_restart_parked_with_geely_not_up_yet(self):
+        car = Car(90, 1000.0, 50.0)
+        car.all_events()
+        new = self.start(car)
+        new.set(90, 1000.0, 50.0)
+        new.all_events()
+        for _ in range(3):
+            new.tick()
+        self.assertIsNone(new.t.session)
+        self.assertIsNone(new.t.data["trip"])
+        self.assertIsNone(new.t.data["outage"])
+
+
 class Trips(unittest.TestCase):
     def test_driving_without_readings_is_not_a_trip(self):
         car = Car(90, 1000.0, 50.0)
